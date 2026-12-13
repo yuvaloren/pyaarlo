@@ -1,4 +1,8 @@
 Unreleased
+  - Camera: Live view (`get_stream()` / `start_stream()`) while Arlo records a clip, or
+    while another client is viewing the camera, now asks Arlo for the stream already
+    running (`action: "get"`) instead of returning no URL. No new user stream is
+    started then, because one ends Arlo's recording when it connects (#151).
   - Base Station: Deduplicate repeated `2059 Device is offline` warnings from periodic
     base station pings. Log the initial offline response as a warning and subsequent
     responses at debug level until the device recovers.
