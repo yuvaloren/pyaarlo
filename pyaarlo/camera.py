@@ -17,6 +17,7 @@ from .constant import (
     BRIGHTNESS_KEY,
     CAPTURED_TODAY_KEY,
     CRY_DETECTION_KEY,
+    DEFAULT_REMOTE_SNAPSHOT_TIMEOUT,
     FLIP_KEY,
     FLOODLIGHT_BRIGHTNESS1_KEY,
     FLOODLIGHT_BRIGHTNESS2_KEY,
@@ -32,6 +33,9 @@ from .constant import (
     LAST_VIDEO_THUMBNAIL_URL_KEY,
     LAST_VIDEO_OBJECT_TYPE,
     LAST_VIDEO_OBJECT_REGION,
+    LAST_VIDEO_CAPTION_KEY,
+    LAST_VIDEO_PEOPLE_KEY,
+    LAST_VIDEO_VEHICLES_KEY,
     LIGHT_BRIGHTNESS_KEY,
     LIGHT_MODE_KEY,
     MEDIA_COUNT_KEY,
@@ -52,9 +56,12 @@ from .constant import (
     SIP_PUSH_TO_TALK_KEY,
     SIP_STREAMING_KEY,
     SIREN_STATE_KEY,
+    SMART_FEATURES_KEY,
     SNAPSHOT_KEY,
     SPOTLIGHT_BRIGHTNESS_KEY,
     SPOTLIGHT_KEY,
+    PAN_KEY,
+    TILT_KEY,
     STREAM_SNAPSHOT_KEY,
     STREAM_SNAPSHOT_PATH,
     STREAM_START_PATH,
@@ -170,6 +177,9 @@ class ArloCamera(ArloChildDevice):
                 self._save_and_do_callbacks(LAST_VIDEO_THUMBNAIL_URL_KEY, videos[0].thumbnail_url)
                 self._save_and_do_callbacks(LAST_VIDEO_OBJECT_TYPE, videos[0].object_type)
                 self._save_and_do_callbacks(LAST_VIDEO_OBJECT_REGION, videos[0].object_region)
+                self._save_and_do_callbacks(LAST_VIDEO_CAPTION_KEY, None)
+                self._save_and_do_callbacks(LAST_VIDEO_PEOPLE_KEY, [])
+                self._save_and_do_callbacks(LAST_VIDEO_VEHICLES_KEY, [])
 
         # Tell anyone listening about the new capture and how it affects things.
         self._save_and_do_callbacks(CAPTURED_TODAY_KEY, captured_today)
@@ -230,7 +240,7 @@ class ArloCamera(ArloChildDevice):
             self.debug(f"updating snapshot for {self.name} ({date_str})")
             self._save_and_do_callbacks(LAST_IMAGE_SRC_KEY, "snapshot/" + date_str)
             self._save_and_do_callbacks(LAST_IMAGE_DATA_KEY, img)
-            self._stop_snapshot()
+            await self._stop_snapshot()
         else:
             date_str = date.strftime(self._core.cfg.last_format)
             self.vdebug(f"ignoring snapshot for {self.name} ({date_str})")
@@ -252,20 +262,24 @@ class ArloCamera(ArloChildDevice):
             self.debug("turning recent OFF for " + self._name)
             self._do_callbacks(RECENT_ACTIVITY_KEY, False)
 
-    def _stop_snapshot(self):
+    async def _stop_snapshot(self) -> None:
         # Signal to anybody waiting.
+        had_remote = "snapshot" in self._remote_users
+        had_request = self.has_user_request("snapshot")
         self._remote_users.discard("snapshot")
-        if not self.has_user_request("snapshot"):
-            return
         self._user_requests.discard("snapshot")
+
+        if not had_remote and not had_request:
+            return
+
         self._dump_activities("_stop_snapshot")
         self._stream_state_event.set()
         # Clear the event so the next wait will pause
         self._stream_state_event.clear()
 
         # Stop based on how we were started.
-        if not self.is_taking_idle_snapshot:
-            self._stop_stream(stopping_for="snapshot")
+        if self.has_local_user("snapshot"):
+            await self._stop_stream(stopping_for="snapshot")
 
         # Signal stop.
         self.debug("snapshot finished, re-signal real state")
@@ -354,6 +368,21 @@ class ArloCamera(ArloChildDevice):
         self._stream_url = stream_url
         return stream_url
 
+    async def _wait_for_remote_snapshot(self, timeout: float = DEFAULT_REMOTE_SNAPSHOT_TIMEOUT) -> None:
+        async def _wait_loop() -> None:
+            while (
+                self.is_taking_idle_snapshot
+                and self.has_remote_user("snapshot")
+                and not self.has_user_request("snapshot")
+            ):
+                self._stream_state_event.clear()
+                await self._stream_state_event.wait()
+
+        try:
+            await asyncio.wait_for(_wait_loop(), timeout=timeout)
+        except asyncio.TimeoutError:
+            self.debug("timed out waiting for remote snapshot")
+
     async def _start_stream(self, starting_for, user_agent=None):
         async with self._stream_lock:
             return await self._start_stream_locked(starting_for, user_agent)
@@ -380,6 +409,22 @@ class ArloCamera(ArloChildDevice):
             self._local_users.add(starting_for)
             self._dump_activities("_start_stream")
             return self._stream_url
+
+        # Allow short remote motion snapshots to finish.
+        timeout = getattr(self._core.cfg, "remote_snapshot_timeout", DEFAULT_REMOTE_SNAPSHOT_TIMEOUT)
+        try:
+            timeout_val = float(timeout)
+        except (TypeError, ValueError):
+            timeout_val = DEFAULT_REMOTE_SNAPSHOT_TIMEOUT
+
+        if (
+            timeout_val > 0
+            and self.is_taking_idle_snapshot
+            and self.has_remote_user("snapshot")
+            and not self.has_user_request("snapshot")
+        ):
+            self.debug("waiting for remote snapshot to complete")
+            await self._wait_for_remote_snapshot(timeout_val)
 
         # We can't start a stream if we are doing a straight snapshot.
         if self.is_taking_idle_snapshot:
@@ -418,6 +463,8 @@ class ArloCamera(ArloChildDevice):
         return stream_url
 
     async def _stop_stream(self, stopping_for="streaming"):
+        if not self.has_local_user(stopping_for):
+            return
         self._local_users.discard(stopping_for)
         self._dump_activities("_stop_stream")
         if self.has_any_local_users:
@@ -679,6 +726,63 @@ class ArloCamera(ArloChildDevice):
     @property
     def last_video_object_region(self):
         return self._load(LAST_VIDEO_OBJECT_REGION, None)
+
+    @property
+    def last_video_caption(self) -> str | None:
+        return self._load(LAST_VIDEO_CAPTION_KEY, None)
+
+    @property
+    def last_video_people(self) -> list[str]:
+        return self._load(LAST_VIDEO_PEOPLE_KEY, [])
+
+    @property
+    def last_video_vehicles(self) -> list[str]:
+        return self._load(LAST_VIDEO_VEHICLES_KEY, [])
+
+    @property
+    def smart_features(self) -> dict[str, Any] | None:
+        """Return videoFeatures dictionary for this camera from subscription features, or None if not loaded."""
+        all_features = self._core.st.get(["ARLO", SMART_FEATURES_KEY], default=None)
+        if all_features is None:
+            return None
+        if isinstance(all_features, dict):
+            for key, val in all_features.items():
+                if (key == self.device_id or key.endswith(f"_{self.device_id}")) and isinstance(val, dict):
+                    smart = val.get("smartFeatures", {})
+                    if isinstance(smart, dict):
+                        vf = smart.get("videoFeatures", {})
+                        if isinstance(vf, dict):
+                            return vf
+        return {}
+
+    @property
+    def has_ai_captions(self) -> bool:
+        """Returns True if camera supports and has AI event captions enabled."""
+        vf = self.smart_features
+        if vf is None:
+            return True
+        return bool(vf.get("aiCaptions", False))
+
+    @property
+    def has_vehicle_recognition(self) -> bool:
+        """Returns True if camera supports and has vehicle recognition enabled."""
+        vf = self.smart_features
+        if vf is None:
+            return True
+        return bool(vf.get("vehicleRecognition", False))
+
+    @property
+    def has_face_recognition(self) -> bool:
+        """Returns True if camera supports and has face recognition enabled."""
+        vf = self.smart_features
+        if vf is None:
+            return True
+        return bool(vf.get("faceRecognition", False))
+
+    @property
+    def has_recognition(self) -> bool:
+        """Returns True if camera supports vehicle or face recognition."""
+        return self.has_vehicle_recognition or self.has_face_recognition
 
     def last_n_videos(self, count):
         """Returns the last count video objects describing the last captured videos.
@@ -1073,6 +1177,44 @@ class ArloCamera(ArloChildDevice):
         """Fetch and refresh the cloud capability document for this camera."""
         from .capabilities import get_capabilities
         return await get_capabilities(self._core, self.model_id, self.interface_version)
+
+    async def _async_ptz_notify(self, action: str, properties: dict[str, Any]) -> bool:
+        """Return whether the cloud accepted the command, not motor completion."""
+        gateway = self if self.parent_id == self.device_id else self.base_station
+        if gateway is None or gateway.device_id != self.parent_id:
+            return False
+        transaction = await self._core.be.notify(
+            device_id=gateway.device_id,
+            xcloud_id=gateway.xcloud_id,
+            body={
+                "action": action,
+                "resource": f"{self.resource_id}/ptz",
+                "publishResponse": True,
+                "properties": properties,
+            },
+            wait_for="response",
+        )
+        return bool(transaction)
+
+    async def async_ptz_relative_move(self, pan: float, tilt: float) -> bool:
+        """Move by normalized offsets; positive values move right and up."""
+        for value, axis in ((pan, PAN_KEY), (tilt, TILT_KEY)):
+            if type(value) not in (float, int) or not -1 <= value <= 1:
+                raise ValueError("PTZ offsets must be between -1 and 1")
+            if value and not self.has_capability(axis):
+                raise ValueError(f"Camera does not support {axis}")
+        if not pan and not tilt:
+            raise ValueError("Specify a nonzero pan or tilt offset")
+        return await self._async_ptz_notify(
+            "relativeMove",
+            {"panTiltSpaces": {"translationGenericSpace": {"x": pan, "y": tilt}}},
+        )
+
+    async def async_ptz_home(self) -> bool:
+        """Return a motorized camera to its saved home position."""
+        if not (self.has_capability(PAN_KEY) or self.has_capability(TILT_KEY)):
+            raise ValueError("Camera does not support pan or tilt")
+        return await self._async_ptz_notify("gotoHomePosition", {})
 
     async def get_sip_info(self) -> dict[str, Any]:
         """Opens SIP/WebRTC signaling for this camera and returns its ICE servers.

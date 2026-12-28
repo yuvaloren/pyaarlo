@@ -12,6 +12,7 @@ from ..constant import (
     DEFAULT_HOST,
     DEFAULT_MEDIA_RETENTION_DAYS,
     DEFAULT_MQTT_PORT,
+    DEFAULT_REMOTE_SNAPSHOT_TIMEOUT,
     ECDH_CURVES,
     MQTT_HOST,
     PRELOAD_DAYS,
@@ -249,6 +250,10 @@ class ArloCfg:
         return self._get_bool("no_media_upload", False)
 
     @property
+    def event_captions(self) -> bool:
+        return self._get_bool("event_captions", False)
+
+    @property
     def media_retry(self) -> list[int]:
         retries = cast(list[int], self._kw.get("media_retry", []))
         if not retries and self.no_media_upload:
@@ -311,6 +316,10 @@ class ArloCfg:
     @property
     def snapshot_timeout(self) -> int:
         return self._get_int("snapshot_timeout", 60)
+
+    @property
+    def remote_snapshot_timeout(self) -> float:
+        return self._get_float("remote_snapshot_timeout", DEFAULT_REMOTE_SNAPSHOT_TIMEOUT)
 
     @property
     def verbose(self) -> bool:
